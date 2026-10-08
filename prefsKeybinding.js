@@ -4,7 +4,8 @@ import GLib from 'gi://GLib';
 import GObject from 'gi://GObject';
 import Gtk from 'gi://Gtk';
 
-import { AcceleratorParse } from './acceleratorparse.js';
+import { AcceleratorParse, MOUSE_SCROLL_UP, MOUSE_SCROLL_DOWN, scrollKeyName } from './acceleratorparse.js';
+import { ScrollCaptureClient } from './scrollcapture.js';
 
 const _ = s => s;
 
@@ -144,6 +145,9 @@ const forbiddenKeyvals = [
 ];
 
 function isValidBinding(combo) {
+    if (scrollKeyName(combo.keyval))
+        return combo.mods !== 0;
+
     if ((combo.mods === 0 || combo.mods === Gdk.ModifierType.SHIFT_MASK) && combo.keycode !== 0) {
         const keyval = combo.keyval;
         if ((keyval >= Gdk.KEY_a && keyval <= Gdk.KEY_z) ||
@@ -241,7 +245,7 @@ const Combo = GObject.registerClass({
     }
 
     get keycode() {
-        if (this.disabled) {
+        if (this.disabled || scrollKeyName(this.keyval)) {
             return 0;
         } else if (!this._keycode) {
             let [ok, key, mask] = this.acceleratorParse.accelerator_parse(this.keystr);
@@ -259,6 +263,8 @@ const Combo = GObject.registerClass({
     get keystr() {
         if (this.disabled)
             return '';
+        else if (scrollKeyName(this.keyval))
+            return Gtk.accelerator_name(0, this.mods) + scrollKeyName(this.keyval);
         else
             return Gtk.accelerator_name(this.keyval, this.mods);
     }
@@ -266,6 +272,11 @@ const Combo = GObject.registerClass({
     get label() {
         if (this.disabled)
             return _('Disabled');
+        else if (scrollKeyName(this.keyval)) {
+            const modifiers = Gtk.accelerator_get_label(0, this.mods);
+            const direction = this.keyval === MOUSE_SCROLL_UP ? _('Scroll Up') : _('Scroll Down');
+            return modifiers ? `${modifiers}+${direction}` : direction;
+        }
         else
             return Gtk.accelerator_get_label(this.keyval, this.mods);
     }
@@ -616,6 +627,8 @@ const ComboRow = GObject.registerClass({
         'placeholderPage',
         'editPage',
         'shortcutLabel',
+        'scrollLabel',
+        'wheelControls',
         'deleteButton',
         'conflictButton',
         'conflictList',
@@ -651,13 +664,56 @@ const ComboRow = GObject.registerClass({
 }, class ComboRow extends Gtk.ListBoxRow {
     _init(params = {}) {
         super._init(params);
+        this.acceleratorParse = this.keybinding.acceleratorParse;
+        this._scrollCapture = new ScrollCaptureClient();
 
         let controller;
         controller = Gtk.EventControllerKey.new();
         controller.connect('key-pressed', (controller, keyval, keycode, state) => {
-            this._onKeyPressed(controller, keyval, keycode, state);
+            return this._onKeyPressed(controller, keyval, keycode, state);
         });
         this.add_controller(controller);
+
+        controller = Gtk.EventControllerScroll.new(
+            Gtk.EventControllerScrollFlags.VERTICAL | Gtk.EventControllerScrollFlags.DISCRETE);
+        controller.set_propagation_phase(Gtk.PropagationPhase.CAPTURE);
+        controller.connect('scroll', (controller, _dx, dy) => {
+            if (!this.editing || dy === 0)
+                return Gdk.EVENT_PROPAGATE;
+
+            const mods = controller.get_current_event_state() & Gtk.accelerator_get_default_mod_mask();
+            const keyval = dy < 0 ? MOUSE_SCROLL_UP : MOUSE_SCROLL_DOWN;
+            this._recordScroll(keyval, mods);
+            return Gdk.EVENT_STOP;
+        });
+        this.add_controller(controller);
+
+        this._wheelModifiers = [
+            ['Super', Gdk.ModifierType.SUPER_MASK],
+            ['Ctrl', Gdk.ModifierType.CONTROL_MASK],
+            ['Alt', Gdk.ModifierType.ALT_MASK],
+            ['Shift', Gdk.ModifierType.SHIFT_MASK],
+        ].map(([label, mask]) => {
+            const button = new Gtk.ToggleButton({ label, active: label === 'Super' });
+            this._wheelControls.append(button);
+            return { button, mask };
+        });
+        const directionButtons = [];
+        for (const [label, keyval] of [['Scroll Up', MOUSE_SCROLL_UP], ['Scroll Down', MOUSE_SCROLL_DOWN]]) {
+            const button = new Gtk.Button({ label });
+            button.connect('clicked', () => {
+                const mods = this._wheelModifiers.reduce((mask, m) => mask | (m.button.active ? m.mask : 0), 0);
+                this._recordScroll(keyval, mods);
+            });
+            this._wheelControls.append(button);
+            directionButtons.push(button);
+        }
+        this._wheelModifiers.forEach(m => m.button.connect('toggled', () => {
+            directionButtons.forEach(button => {
+                button.sensitive = this._wheelModifiers.some(modifier => modifier.button.active);
+            });
+        }));
+        this.connect('unmap', () => this.editing = false);
 
         controller = Gtk.EventControllerFocus.new();
         controller.connect('leave', () => {
@@ -721,9 +777,13 @@ const ComboRow = GObject.registerClass({
 
     _grabKeyboard() {
         this.get_root().get_surface().inhibit_system_shortcuts(null);
+        this._scrollCapture.start((direction, mods) => {
+            this._recordScroll(direction < 0 ? MOUSE_SCROLL_UP : MOUSE_SCROLL_DOWN, mods);
+        });
     }
 
     _ungrabKeyboard() {
+        this._scrollCapture.stop();
         // using optionals here since may have already been ungrabbed
         this.get_root()?.get_surface()?.restore_system_shortcuts();
     }
@@ -766,6 +826,9 @@ const ComboRow = GObject.registerClass({
 
         const event = controller.get_current_event();
         const isModifier = event.is_modifier();
+        // A modifier press starts the gesture; wait for its key or wheel step.
+        if (isModifier)
+            return Gdk.EVENT_STOP;
 
         // Escape cancels
         if (!isModifier && modmask === 0 && keyvalLower === Gdk.KEY_Escape) {
@@ -814,6 +877,14 @@ const ComboRow = GObject.registerClass({
         }
     }
 
+    _recordScroll(keyval, mods) {
+        if (!this.editing)
+            return;
+        mods &= Gtk.accelerator_get_default_mod_mask();
+        if (mods)
+            this._updateKeybinding(new Combo({ keyval, mods }, this.acceleratorParse));
+    }
+
     _updateState() {
         if (!this._stack) {
             return;
@@ -830,10 +901,18 @@ const ComboRow = GObject.registerClass({
             this._ungrabKeyboard();
 
             if (this._combo && !this._combo.disabled) {
-                this._shortcutLabel.accelerator = this._combo.keystr;
+                const scroll = scrollKeyName(this._combo.keyval) !== null;
+                this._shortcutLabel.visible = !scroll;
+                this._scrollLabel.visible = scroll;
+                if (scroll)
+                    this._scrollLabel.label = this._combo.label;
+                else
+                    this._shortcutLabel.accelerator = this._combo.keystr;
                 this._deleteButton.visible = true;
                 this._conflictButton.visible = this.collisions.length > 0;
             } else {
+                this._shortcutLabel.visible = true;
+                this._scrollLabel.visible = false;
                 this._shortcutLabel.accelerator = '';
                 this._deleteButton.visible = false;
             }

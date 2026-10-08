@@ -1,8 +1,12 @@
 import Clutter from 'gi://Clutter';
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import { MOUSE_SCROLL_UP, MOUSE_SCROLL_DOWN, isScrollBinding } from './acceleratorparse.js';
+import { ScrollCaptureService } from './scrollcapture.js';
 
 import {
     Settings, Utils, Tiling, Navigator,
@@ -15,13 +19,52 @@ const display = global.display;
 
 const KEYBINDINGS_KEY = 'org.gnome.shell.extensions.paperwm.keybindings';
 
-let keybindSettings;
+let keybindSettings, keyboardSettings, scrollBindings, scrollCapture;
+// Ignore Caps Lock, Num Lock and pointer-button state when matching shortcuts.
+const SCROLL_MODIFIER_MASK = 0xff & ~(Clutter.ModifierType.LOCK_MASK | Clutter.ModifierType.MOD2_MASK);
+
+function scrollMaskOfKeystr(keystr) {
+    const [, , virtualMask] = Settings.accelerator_parse(keystr);
+    if (Seat.get_keymap().map_virtual_modifiers)
+        return devirtualizeMask(virtualMask) & SCROLL_MODIFIER_MASK;
+
+    // GNOME 50 removed the public keymap translator, but events still carry
+    // raw XKB masks. The compositor exposes its resolved window-action mask.
+    let mask = virtualMask;
+    const compositorMask = Meta.prefs_get_mouse_button_mods();
+    if (compositorMask && (mask & compositorMask) === compositorMask)
+        mask = (mask & ~compositorMask) | display.get_compositor_modifiers();
+    // Standard XKB aliases for modifiers outside the window-action binding.
+    if (mask & Clutter.ModifierType.SUPER_MASK)
+        mask |= Clutter.ModifierType.MOD4_MASK;
+    if (mask & Clutter.ModifierType.HYPER_MASK)
+        mask |= Clutter.ModifierType.MOD4_MASK;
+    if (mask & Clutter.ModifierType.META_MASK)
+        mask |= Clutter.ModifierType.MOD1_MASK;
+    return mask & SCROLL_MODIFIER_MASK;
+}
+
 export function enable(extension) {
     // restore previous keybinds (in case failed to restore last time, e.g. gnome crash etc)
     Settings.updateOverrides();
 
     keybindSettings = extension.getSettings(KEYBINDINGS_KEY);
+    // Mutter only understands keyboard accelerators. Mirror those into a private
+    // backend so wheel shortcuts can share the existing settings string arrays.
+    keyboardSettings = new Gio.Settings({
+        settings_schema: keybindSettings.settings_schema,
+        backend: Gio.memory_settings_backend_new(),
+    });
+    keybindSettings.list_keys().forEach(updateKeyboardBinding);
     setupActions(keybindSettings);
+    rebuildScrollBindings();
+    scrollCapture = new ScrollCaptureService(() => display.focus_window?.get_pid());
+    signals.connect(keybindSettings, 'changed', (_settings, key) => {
+        updateKeyboardBinding(key);
+        rebuildScrollBindings();
+    });
+    signals.connect(global.stage, 'captured-event', (_stage, event) => handleScrollEvent(event));
+    signals.connect(display, 'notify::compositor-modifiers', () => rebuildScrollBindings());
     signals.connect(display, 'accelerator-activated', (display, actionId, deviceId, timestamp) => {
         handleAccelerator(display, actionId, deviceId, timestamp);
     });
@@ -42,16 +85,104 @@ export function enable(extension) {
 }
 
 export function disable() {
+    scrollCapture?.destroy();
+    scrollCapture = null;
+    Utils.timeout_remove(pendingMonitorMove);
+    pendingMonitorMove = null;
     signals.destroy();
     signals = null;
     actions.forEach(disableAction);
     Settings.restoreConflicts();
 
     keybindSettings = null;
+    keyboardSettings = null;
+    scrollBindings = null;
     actions = null;
     nameMap = null;
     actionIdMap = null;
     keycomboMap = null;
+}
+
+function updateKeyboardBinding(key) {
+    keyboardSettings.set_strv(key, keybindSettings.get_strv(key).filter(keystr => !isScrollBinding(keystr)));
+}
+
+function rebuildScrollBindings() {
+    scrollBindings = new Map();
+    for (const action of actions) {
+        if (action.options.settings !== keybindSettings)
+            continue;
+        for (const keystr of keybindSettings.get_strv(action.name)) {
+            if (!isScrollBinding(keystr))
+                continue;
+            const [, keyval] = Settings.accelerator_parse(keystr);
+            const mask = scrollMaskOfKeystr(keystr);
+            if (!mask)
+                continue;
+            const combo = `${keyval}|${mask}`;
+            // Conflicts are shown in preferences; only dispatch one action.
+            if (!scrollBindings.has(combo))
+                scrollBindings.set(combo, { action, mask });
+        }
+    }
+}
+
+export function handleScrollEvent(event) {
+    const allowedMode = (Main.actionMode & Shell.ActionMode.NORMAL) !== 0 ||
+        (Navigator.navigating && Main.actionMode === Shell.ActionMode.NONE);
+    if (event.type() !== Clutter.EventType.SCROLL ||
+        !allowedMode)
+        return Clutter.EVENT_PROPAGATE;
+
+    let keyval;
+    switch (event.get_scroll_direction()) {
+    case Clutter.ScrollDirection.UP:
+        keyval = MOUSE_SCROLL_UP;
+        break;
+    case Clutter.ScrollDirection.DOWN:
+        keyval = MOUSE_SCROLL_DOWN;
+        break;
+    default:
+        // Discrete wheel steps only: do not also dispatch their smooth events,
+        // or turn ordinary two-finger touchpad scrolling into wheel shortcuts.
+        return Clutter.EVENT_PROPAGATE;
+    }
+
+    const mask = event.get_state() & SCROLL_MODIFIER_MASK;
+    if (!mask)
+        return Clutter.EVENT_PROPAGATE;
+
+    // Convert the raw XKB modifiers into GTK's virtual modifier bits.
+    let mods = mask;
+    const compositorMask = display.get_compositor_modifiers();
+    if (compositorMask && (mods & compositorMask) === compositorMask)
+        mods = (mods & ~compositorMask) | Meta.prefs_get_mouse_button_mods();
+    if (mods & Clutter.ModifierType.MOD4_MASK)
+        mods = (mods & ~Clutter.ModifierType.MOD4_MASK) | Clutter.ModifierType.SUPER_MASK;
+    if (scrollCapture?.forward(keyval === MOUSE_SCROLL_UP ? -1 : 1, mods))
+        return Clutter.EVENT_STOP;
+
+    const match = scrollBindings.get(`${keyval}|${mask}`);
+    if (!match)
+        return Clutter.EVENT_PROPAGATE;
+
+    const { action } = match;
+    const space = Tiling.spaces.selectedSpace;
+    const metaWindow = space.selectedWindow;
+    if (!metaWindow && (action.options.mutterFlags & Meta.KeyBindingFlags.PER_WINDOW))
+        return Clutter.EVENT_STOP;
+
+    const binding = {
+        get_name: () => action.name,
+        get_mask: () => mask,
+        is_reversed: () => !!(action.options.mutterFlags & Meta.KeyBindingFlags.IS_REVERSED),
+    };
+    if (action.options.opensNavigator || Navigator.navigating) {
+        Navigator.preview_navigate(metaWindow, space, { display, binding, action });
+    } else {
+        action.handler(metaWindow, space, { display, binding });
+    }
+    return Clutter.EVENT_STOP;
 }
 
 export function registerPaperAction(actionName, handler, flags) {
@@ -83,6 +214,60 @@ export function registerMinimapAction(name, handler) {
 
 
 let signals, actions, nameMap, actionIdMap, keycomboMap;
+let pendingMonitorMove = null;
+
+function moveWindowOrMonitor(metaWindow, space, direction) {
+    const position = space.positionOf(metaWindow);
+    if (!position)
+        return;
+    const [index, row] = position;
+    if (index < 0 || row < 0 || pendingMonitorMove !== null)
+        return;
+
+    let atEdge, monitorDirection;
+    switch (direction) {
+    case Meta.MotionDirection.LEFT:
+        atEdge = index === 0;
+        monitorDirection = Meta.DisplayDirection.LEFT;
+        break;
+    case Meta.MotionDirection.RIGHT:
+        atEdge = index === space.length - 1;
+        monitorDirection = Meta.DisplayDirection.RIGHT;
+        break;
+    case Meta.MotionDirection.UP:
+        atEdge = row === 0;
+        monitorDirection = Meta.DisplayDirection.UP;
+        break;
+    case Meta.MotionDirection.DOWN:
+        atEdge = row === space[index].length - 1;
+        monitorDirection = Meta.DisplayDirection.DOWN;
+        break;
+    default:
+        return;
+    }
+
+    if (!atEdge) {
+        space.swap(direction, metaWindow);
+        return;
+    }
+    if (Tiling.inGrab ||
+        display.get_monitor_neighbor_index(space.monitor.index, monitorDirection) === -1)
+        return;
+
+    // Finish the key event before releasing the navigator's keyboard grab.
+    pendingMonitorMove = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+        pendingMonitorMove = null;
+        if (!metaWindow.get_compositor_private() ||
+            Tiling.spaces.spaceOfWindow(metaWindow) !== space)
+            return GLib.SOURCE_REMOVE;
+
+        Navigator.finishDispatching();
+        // Navigation can select a window other than the currently focused one.
+        space.activateWithFocus(metaWindow, false, false);
+        Tiling.spaces.switchMonitor(monitorDirection, true);
+        return GLib.SOURCE_REMOVE;
+    });
+}
 export function setupActions(settings) {
     signals = new Utils.Signals();
     actions = [];
@@ -229,13 +414,13 @@ export function setupActions(settings) {
     registerMinimapAction("switch-global-down", (mw, space) => space.switchGlobalDown());
 
     registerMinimapAction("move-left",
-        (_mw, space) => space.swap(Meta.MotionDirection.LEFT));
+        (mw, space) => moveWindowOrMonitor(mw, space, Meta.MotionDirection.LEFT));
     registerMinimapAction("move-right",
-        (_mw, space) => space.swap(Meta.MotionDirection.RIGHT));
+        (mw, space) => moveWindowOrMonitor(mw, space, Meta.MotionDirection.RIGHT));
     registerMinimapAction("move-up",
-        (_mw, space) => space.swap(Meta.MotionDirection.UP));
+        (mw, space) => moveWindowOrMonitor(mw, space, Meta.MotionDirection.UP));
     registerMinimapAction("move-down",
-        (_mw, space) => space.swap(Meta.MotionDirection.DOWN));
+        (mw, space) => moveWindowOrMonitor(mw, space, Meta.MotionDirection.DOWN));
 
     registerPaperAction("toggle-scratch-window",
         Scratch.toggleScratchWindow);
@@ -575,7 +760,7 @@ export function enableAction(action) {
     if (action.options.settings) {
         let actionId = Main.wm.addKeybinding(
             action.mutterName,
-            action.options.settings,
+            action.options.settings === keybindSettings ? keyboardSettings : action.options.settings,
             action.options.mutterFlags || Meta.KeyBindingFlags.NONE,
             Shell.ActionMode.NORMAL,
             action.keyHandler);

@@ -1,0 +1,68 @@
+[tasks.sync]
+description = "Check upstream develop and prepare a fork update in a separate worktree"
+usage = 'flag "--check" help="Show upstream and patch status without preparing a branch"'
+run = '''
+#!/bin/sh
+set -eu
+
+git fetch --no-tags upstream \
+    refs/heads/develop:refs/remotes/upstream/develop \
+    refs/heads/release:refs/remotes/upstream/release
+git fetch --no-tags origin refs/heads/master:refs/remotes/origin/master
+base=$(git rev-parse refs/remotes/upstream/develop)
+base_short=$(git rev-parse --short "$base")
+fork_tip=$(git rev-parse refs/remotes/origin/master)
+
+printf 'Upstream develop is at %s.\nFork commits without matching upstream patches\n' "$base_short"
+git --no-pager log --right-only --cherry-pick --no-merges --oneline \
+    "$base...$fork_tip" ^refs/remotes/upstream/release
+if git merge-base --is-ancestor "$base" "$fork_tip"; then
+    echo 'origin/master already contains upstream develop.'
+    exit 0
+fi
+
+echo 'Changes on upstream develop since the last integration'
+git --no-pager log --first-parent --oneline "$fork_tip..$base"
+if [ "${usage_check:-false}" = true ]; then
+    exit 0
+fi
+
+if git show-ref --verify --quiet refs/heads/master &&
+    ! git merge-base --is-ancestor refs/heads/master "$fork_tip"; then
+    echo 'Local master has commits missing from origin/master. Reconcile master before syncing.' >&2
+    exit 1
+fi
+
+branch="sync/develop-$base_short"
+checkout="../PaperWM-sync-develop-$base_short"
+git worktree add -b "$branch" "$checkout" "$base"
+printf '\nReview the merge in %s. If there are conflicts, resolve them there and run git merge --continue.\n' "$checkout"
+printf 'Run the tests from this checkout.\n  mise run test %s\n  mise run test-shell %s\n' "$checkout" "$checkout"
+printf 'Publish after review and tests.\n  git push origin %s:master\n' "$branch"
+git -C "$checkout" merge --no-ff -m "Merge custom PaperWM changes into develop at $base_short" "$fork_tip"
+'''
+
+[tasks.test]
+description = "Run the scratch lifecycle and edge movement tests and validate schemas"
+usage = 'arg "[checkout]" help="PaperWM worktree to test (defaults to this checkout)"'
+run = '''
+#!/bin/sh
+set -eu
+cd "${usage_checkout:-.}"
+glib-compile-schemas --strict --dry-run schemas
+tests/run-scratch-tests
+node tests/edge-monitor-move.mjs
+'''
+
+[tasks.test-shell]
+description = "Run the scroll, shortcut editor, crash, and fullscreen tests in headless GNOME"
+usage = 'arg "[checkout]" help="PaperWM worktree to test (defaults to this checkout)"'
+run = '''
+#!/bin/sh
+set -eu
+cd "${usage_checkout:-.}"
+for module in shell-scroll.js shell-scroll-editor.js shell-crash.js shell-fullscreen.js; do
+    printf '\n%s\n' "$module"
+    PAPERWM_TEST_MODULE="$module" tests/run-shell-scroll.sh
+done
+'''

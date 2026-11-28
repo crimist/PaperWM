@@ -121,9 +121,7 @@ export function enable (extension) {
     signals.connect(panelBox, 'show', () => {
         fixTopBar();
     });
-    // signals.connect(panelBox, 'hide', () => {
-    //     fixTopBar();
-    // });
+    signals.connect(display, 'in-fullscreen-changed', fixTopBar);
 
     signals.connect(Main.panel, 'scroll-event', (_actor, event) => {
         topBarScrollAction(event);
@@ -876,7 +874,8 @@ export const WorkspaceMenu = GObject.registerClass(
  * @returns Monitor
  */
 export function panelMonitor() {
-    return Main.layoutManager.primaryMonitor;
+    const layout = Main.layoutManager;
+    return layout.findMonitorForActor(panelBox) ?? layout.primaryMonitor;
 }
 
 /**
@@ -936,9 +935,10 @@ export function fixTopBar() {
     // selected is current (tiled) selected window (can be different to focused window)
     const selected = space.selectedWindow;
     const focused = display.focus_window;
-    const focusIsFloatOrScratch = focused && (space.isFloating(focused) || Scratch.isScratchWindow(focused));
-    // check if is currently fullscreened (check focused-floating, focused-scratch, and selected/tiled window)
-    const fullscreen = focusIsFloatOrScratch ? focused.fullscreen : selected && selected.fullscreen;
+    const focusIsFloatOrScratch = focused?.get_monitor() === space.monitor.index &&
+        (space.isFloating(focused) || Scratch.isScratchWindow(focused));
+    const fullscreen = space.monitor.inFullscreen ||
+        (focusIsFloatOrScratch ? focused.fullscreen : selected?.fullscreen);
 
     if (normal && !space.showTopBar) {
         hideTopBar();

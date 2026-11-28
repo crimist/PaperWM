@@ -61,7 +61,7 @@ run = '''
 #!/bin/sh
 set -eu
 cd "${usage_checkout:-.}"
-for module in shell-scroll.js shell-scroll-editor.js shell-crash.js shell-fullscreen.js; do
+for module in shell-scroll.js shell-scroll-editor.js shell-crash.js shell-fullscreen.js shell-panel.js; do
     printf '\n%s\n' "$module"
     PAPERWM_TEST_MODULE="$module" tests/run-shell-scroll.sh
 done
